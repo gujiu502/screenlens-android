@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">屏译球</string>
+    <string name="accessibility_service_description">仅在点击悬浮球后截取画面，用于本地识别并显示中文翻译；不读取控件内容，不保存或上传截图。</string>
 </resources>

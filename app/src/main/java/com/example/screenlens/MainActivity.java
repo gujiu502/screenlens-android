@@ -1,6 +1,5 @@
 package com.example.screenlens;
 
-import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -8,15 +7,12 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.projection.MediaProjectionManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -29,14 +25,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
-    private static final int REQUEST_OVERLAY = 10;
-    private static final int REQUEST_CAPTURE = 11;
-    private static final int REQUEST_NOTIFICATIONS = 12;
-
     private TextView statusTitle;
     private TextView statusBody;
     private Button startButton;
-    private boolean awaitingOverlay;
+    private boolean awaitingAccessibility;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -49,11 +41,6 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
         setContentView(buildContent());
-
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
-        }
     }
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
@@ -74,26 +61,12 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (awaitingAccessibility && ScreenCaptureService.isAccessibilityEnabled(this)) {
+            awaitingAccessibility = false;
+            ScreenCaptureService.setBubbleEnabled(this, true);
+        }
         updateState();
-        if (awaitingOverlay && Settings.canDrawOverlays(this)) {
-            awaitingOverlay = false;
-            requestScreenCapture();
-        }
-    }
-
-    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_CAPTURE) {
-            if (resultCode == RESULT_OK && data != null) {
-                Intent service = new Intent(this, ScreenCaptureService.class)
-                        .setAction(ScreenCaptureService.ACTION_START)
-                        .putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-                        .putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data);
-                startForegroundService(service);
-            } else {
-                showMessage("未获得截屏权限", "系统每次启动服务都会明确询问，屏幕内容不会保存。\n");
-            }
-        }
+        if (startButton != null) startButton.postDelayed(this::updateState, 250);
     }
 
     private View buildContent() {
@@ -123,7 +96,7 @@ public final class MainActivity extends Activity {
         status.setPadding(dp(20), dp(18), dp(20), dp(18));
         status.setBackground(round(0xFF16181A, 20, 0, 0));
         statusTitle = text("尚未启动", 18, Color.WHITE, Typeface.BOLD);
-        statusBody = text("需要悬浮窗和系统截屏授权", 14, 0xFF8D969E, Typeface.NORMAL);
+        statusBody = text("首次只需开启一次系统无障碍服务", 14, 0xFF8D969E, Typeface.NORMAL);
         status.addView(statusTitle);
         status.addView(statusBody, margins(0, 5, 0, 0));
         page.addView(status, margins(0, 24, 0, 16));
@@ -134,8 +107,8 @@ public final class MainActivity extends Activity {
 
         Button stop = button("停止并关闭悬浮窗", Color.WHITE, Color.BLACK, 0xFF3A3D40);
         stop.setOnClickListener(v -> {
-            stopService(new Intent(this, ScreenCaptureService.class));
-            updateState();
+            ScreenCaptureService.setBubbleEnabled(this, false);
+            startButton.postDelayed(this::updateState, 100);
         });
         page.addView(stop, margins(0, 12, 0, 26));
 
@@ -156,26 +129,30 @@ public final class MainActivity extends Activity {
             showMessage("悬浮翻译已开启", "切到任意 App，点击屏幕边缘的“译”即可框选。\n");
             return;
         }
-        if (!Settings.canDrawOverlays(this)) {
-            awaitingOverlay = true;
-            Intent settings = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            startActivityForResult(settings, REQUEST_OVERLAY);
+        if (!ScreenCaptureService.isAccessibilityEnabled(this)) {
+            awaitingAccessibility = true;
+            new AlertDialog.Builder(this)
+                    .setTitle("开启屏译球服务")
+                    .setMessage("请在系统列表中找到“屏译球”并开启。此授权只需一次；应用仅在你点击悬浮球后截图，不读取控件内容。")
+                    .setNegativeButton("取消", (dialog, which) -> awaitingAccessibility = false)
+                    .setPositiveButton("去开启", (dialog, which) -> {
+                        ScreenCaptureService.setBubbleEnabled(this, true);
+                        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    })
+                    .show();
             return;
         }
-        requestScreenCapture();
-    }
-
-    private void requestScreenCapture() {
-        MediaProjectionManager manager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE);
+        ScreenCaptureService.setBubbleEnabled(this, true);
+        startButton.postDelayed(this::updateState, 100);
     }
 
     private void updateState() {
         if (statusTitle == null) return;
         boolean running = ScreenCaptureService.isRunning();
         statusTitle.setText(running ? "悬浮翻译运行中" : "尚未启动");
-        statusBody.setText(running ? "切到其他 App，点击“译”开始框选" : "需要悬浮窗和系统截屏授权");
+        boolean enabled = ScreenCaptureService.isAccessibilityEnabled(this);
+        statusBody.setText(running ? "切到其他 App，点击“译”开始框选；长按关闭"
+                : enabled ? "服务已授权，点击下方按钮即可恢复悬浮球" : "首次只需开启一次系统无障碍服务");
         startButton.setText(running ? "悬浮球已开启" : "开启悬浮翻译");
         startButton.setEnabled(!running);
         startButton.setAlpha(running ? 0.55f : 1f);
