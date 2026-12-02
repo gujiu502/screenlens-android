@@ -10,13 +10,11 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
@@ -25,15 +23,20 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.ProgressBar;
 
 import com.google.mlkit.common.model.DownloadConditions;
 import com.google.mlkit.nl.languageid.LanguageIdentification;
@@ -67,12 +70,20 @@ public final class ScreenCaptureService extends AccessibilityService {
             failOperation("未能取得画面，请再试一次");
         }
     };
+    private final Runnable recognitionTimeout = () -> {
+        if (operationInFlight.get()) {
+            if (this.activeTranslator != null) closeTranslator(this.activeTranslator);
+            failOperation("处理超时，请缩小选区后重试");
+        }
+    };
     private final BroadcastReceiver commandReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (ACTION_START.equals(intent.getAction())) showBubble();
             else if (ACTION_STOP.equals(intent.getAction())) hideBubble();
         }
     };
+    private int operationId;
+    private boolean connected;
     private WindowManager windowManager;
     private CaptureBubbleView bubble;
     private SelectionView selection;
@@ -115,12 +126,17 @@ public final class ScreenCaptureService extends AccessibilityService {
         IntentFilter commands = new IntentFilter();
         commands.addAction(ACTION_START);
         commands.addAction(ACTION_STOP);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(commandReceiver, commands, RECEIVER_NOT_EXPORTED);
-        else registerReceiver(commandReceiver, commands);
+        String permission = getPackageName() + ".CONTROL";
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(commandReceiver, commands, permission, null, RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(commandReceiver, commands, permission, null);
+        }
     }
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        connected = true;
         if (getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_BUBBLE_ENABLED, false)) {
             showBubble();
         }
@@ -128,14 +144,21 @@ public final class ScreenCaptureService extends AccessibilityService {
 
     private void requestCapture() {
         if (!running || !operationInFlight.compareAndSet(false, true)) return;
+        int id = ++operationId;
         removeResultOverlay();
         if (bubble != null) bubble.setVisibility(View.INVISIBLE);
         capturePending.set(true);
         mainHandler.postDelayed(captureTimeout, 3000);
+        mainHandler.postDelayed(() -> {
+            if (isCurrent(id) && capturePending.get()) captureHiddenScreen(id);
+        }, 100);
+    }
+
+    private void captureHiddenScreen(int id) {
         try {
             takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
                 @Override public void onSuccess(ScreenshotResult result) {
-                    if (!capturePending.compareAndSet(true, false)) {
+                    if (id != operationId || !capturePending.compareAndSet(true, false)) {
                         result.getHardwareBuffer().close();
                         return;
                     }
@@ -162,10 +185,10 @@ public final class ScreenCaptureService extends AccessibilityService {
                 }
 
                 @Override public void onFailure(int errorCode) {
-                    if (!capturePending.compareAndSet(true, false)) return;
+                    if (id != operationId || !capturePending.compareAndSet(true, false)) return;
                     Log.e(TAG, "Accessibility screenshot failed: " + errorCode);
                     failOperation(errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
-                            ? "点击太快了，请稍等一秒" : "截屏失败，请重试");
+                            ? "点击太快了，请稍等一秒" : "当前画面无法截取。部分应用禁止截图。");
                 }
             });
         } catch (RuntimeException error) {
@@ -176,19 +199,24 @@ public final class ScreenCaptureService extends AccessibilityService {
     }
 
     private void showBubble() {
-        if (bubble != null) return;
+        if (!connected || bubble != null) return;
         bubble = new CaptureBubbleView(this, this::requestCapture, () -> {
             showToastLike("悬浮翻译已关闭");
             setBubbleEnabled(this, false);
         });
         WindowManager.LayoutParams params = overlayParams(dp(62), dp(62),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
-        params.gravity = Gravity.TOP | Gravity.START;
+        params.gravity = Gravity.TOP | Gravity.LEFT;
         params.x = dp(14);
         params.y = dp(180);
         bubble.attach(windowManager, params);
-        windowManager.addView(bubble, params);
-        running = true;
+        try {
+            windowManager.addView(bubble, params);
+            running = true;
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Unable to show floating control", error);
+            bubble = null;
+        }
         broadcastState();
     }
 
@@ -198,14 +226,24 @@ public final class ScreenCaptureService extends AccessibilityService {
             finishOperation();
             return;
         }
+        int id = operationId;
         selection = new SelectionView(this, screenshot, new SelectionView.Callback() {
             @Override public void onSelected(Rect bitmapRect, Rect screenRect) {
                 removeSelectionOverlay();
-                Bitmap crop = Bitmap.createBitmap(screenshot, bitmapRect.left, bitmapRect.top,
-                        bitmapRect.width(), bitmapRect.height());
-                screenshot.recycle();
+                Bitmap crop;
+                try {
+                    crop = Bitmap.createBitmap(screenshot, bitmapRect.left, bitmapRect.top,
+                            bitmapRect.width(), bitmapRect.height());
+                } catch (RuntimeException | OutOfMemoryError error) {
+                    screenshot.recycle();
+                    failOperation("无法处理选区，请重试");
+                    return;
+                }
+                if (crop != screenshot) screenshot.recycle();
+                mainHandler.postDelayed(recognitionTimeout, 25000);
                 showResult(screenRect, "正在识别文字…", false, false);
-                recognizeAndTranslate(crop, screenRect);
+                if (isCurrent(id)) recognizeAndTranslate(crop, screenRect, id);
+                else crop.recycle();
             }
 
             @Override public void onCancel() {
@@ -217,8 +255,11 @@ public final class ScreenCaptureService extends AccessibilityService {
         WindowManager.LayoutParams params = overlayParams(
                 WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+        params.setFitInsetsTypes(0);
+        params.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         try {
             windowManager.addView(selection, params);
+            selection.focusControls();
         } catch (RuntimeException error) {
             Log.e(TAG, "Unable to show selection overlay", error);
             screenshot.recycle();
@@ -227,37 +268,42 @@ public final class ScreenCaptureService extends AccessibilityService {
         }
     }
 
-    private void recognizeAndTranslate(Bitmap crop, Rect screenRect) {
+    private boolean isCurrent(int id) {
+        return running && operationInFlight.get() && id == operationId;
+    }
+
+    private void recognizeAndTranslate(Bitmap crop, Rect screenRect, int id) {
         InputImage input = InputImage.fromBitmap(crop, 0);
         chineseRecognizer.process(input).addOnCompleteListener(task -> {
             crop.recycle();
-            if (!running) return;
+            if (!isCurrent(id)) return;
             if (!task.isSuccessful()) {
                 Log.e(TAG, "OCR failed", task.getException());
                 showResult(screenRect, "文字识别失败，请重试", true, true);
                 return;
             }
-            finishRecognition(task.getResult().getText().trim(), screenRect);
+            finishRecognition(task.getResult().getText().trim(), screenRect, id);
         });
     }
 
-    private void finishRecognition(String text, Rect screenRect) {
-        if (!running) return;
+    private void finishRecognition(String text, Rect screenRect, int id) {
+        if (!isCurrent(id)) return;
         if (text.isEmpty()) {
             showResult(screenRect, "没有识别到文字\n请缩小选区并确保文字清晰", true, true);
             return;
         }
         showResult(screenRect, "正在识别语言…", false, false);
         languageIdentifier.identifyLanguage(text)
-                .addOnSuccessListener(code -> translate(text, code, screenRect))
+                .addOnSuccessListener(code -> translate(text, code, screenRect, id))
                 .addOnFailureListener(error -> {
+                    if (!isCurrent(id)) return;
                     Log.e(TAG, "Language identification failed", error);
                     showResult(screenRect, "无法识别语言", true, true);
                 });
     }
 
-    private void translate(String text, String languageCode, Rect screenRect) {
-        if (!running) return;
+    private void translate(String text, String languageCode, Rect screenRect, int id) {
+        if (!isCurrent(id)) return;
         if (languageCode == null || "und".equals(languageCode)) {
             showResult(screenRect, "语言不明确\n\n" + text, true, true);
             return;
@@ -278,16 +324,20 @@ public final class ScreenCaptureService extends AccessibilityService {
                 .build());
         activeTranslator = translator;
         showResult(screenRect, "首次使用该语言时需下载模型…", false, false);
+        if (!isCurrent(id)) return;
+        mainHandler.removeCallbacks(recognitionTimeout);
+        mainHandler.postDelayed(recognitionTimeout, 90000);
         translator.downloadModelIfNeeded(new DownloadConditions.Builder().build())
-                .onSuccessTask(unused -> translator.translate(text))
+                .onSuccessTask(unused -> isCurrent(id)
+                        ? translator.translate(text) : com.google.android.gms.tasks.Tasks.forCanceled())
                 .addOnSuccessListener(translated -> {
                     closeTranslator(translator);
-                    showResult(screenRect, translated, false, true);
+                    if (isCurrent(id)) showResult(screenRect, translated, false, true);
                 })
                 .addOnFailureListener(error -> {
                     Log.e(TAG, "Translation failed", error);
                     closeTranslator(translator);
-                    showResult(screenRect, "翻译失败，请检查网络后重试", true, true);
+                    if (isCurrent(id)) showResult(screenRect, "翻译失败，请检查网络后重试", true, true);
                 });
     }
 
@@ -301,60 +351,79 @@ public final class ScreenCaptureService extends AccessibilityService {
     private void showResult(Rect anchor, String text, boolean error, boolean terminal) {
         if (!running) return;
         removeResultOverlay();
-        FrameLayout card = new FrameLayout(this);
-        card.setPadding(dp(18), dp(16), dp(42), dp(16));
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(error ? 0xFFFFF3F4 : Color.WHITE);
-        background.setCornerRadius(dp(20));
-        background.setStroke(dp(2), error ? 0xFFE23B4A : 0xFF494FDF);
-        card.setBackground(background);
-
-        TextView value = new TextView(this);
-        value.setText(text);
-        value.setTextColor(0xFF191C1F);
-        value.setTextSize(16);
-        value.setLineSpacing(dp(3), 1f);
-        value.setTextIsSelectable(false);
-        card.addView(value, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
-
-        Button close = new Button(this);
-        close.setText("×");
-        close.setTextSize(22);
-        close.setTextColor(0xFF505A63);
-        close.setBackgroundColor(Color.TRANSPARENT);
-        close.setContentDescription("关闭翻译");
-        close.setPadding(0, 0, 0, 0);
-        close.setOnClickListener(v -> removeResultOverlay());
-        FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.END);
-        closeParams.setMargins(0, -dp(8), -dp(12), 0);
-        card.addView(close, closeParams);
+        int edge = error ? ScreenUi.WARNING : ScreenUi.ACCENT;
+        LinearLayout card = ScreenUi.column(this);
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.setBackground(ScreenUi.shape(this, ScreenUi.PANEL, 20, edge));
+        String title = error ? "无法完成翻译" : terminal ? "翻译结果" : text;
+        TextView heading = ScreenUi.label(this, title, 18, ScreenUi.TEXT, true);
+        heading.setAccessibilityHeading(true);
+        heading.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        if (terminal) {
+            ScreenUi.icon(heading, error ? R.drawable.ic_warning : R.drawable.ic_check,
+                    error ? ScreenUi.WARNING : ScreenUi.GOOD);
+        } else {
+            ProgressBar spinner = new ProgressBar(this);
+            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ScreenUi.ACCENT));
+            spinner.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.addView(spinner, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        }
+        ScreenUi.add(card, heading, terminal ? 0 : 5);
 
         android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
         windowManager.getDefaultDisplay().getRealMetrics(metrics);
-        int width = Math.min(metrics.widthPixels - dp(24), Math.max(dp(220), anchor.width()));
+        TextView value = ScreenUi.label(this,
+                terminal ? text : "首次翻译一种语言时需要下载模型。", 16, ScreenUi.MUTED, false);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(value);
+        int width = Math.min(metrics.widthPixels - dp(24), Math.max(dp(278), anchor.width()));
+        value.measure(View.MeasureSpec.makeMeasureSpec(width - dp(32), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        LinearLayout.LayoutParams bodySize = new LinearLayout.LayoutParams(-1,
+                Math.min(value.getMeasuredHeight(), Math.max(dp(48), metrics.heightPixels / 5)));
+        bodySize.topMargin = dp(8);
+        card.addView(scroll, bodySize);
+
+        Button close = ScreenUi.button(this, terminal ? "关闭" : "取消", true);
+        ScreenUi.icon(close, R.drawable.ic_close, ScreenUi.BG);
+        close.setOnClickListener(v -> {
+            if (terminal) removeResultOverlay();
+            else cancelOperation();
+        });
+        ScreenUi.add(card, close, 12);
         WindowManager.LayoutParams params = overlayParams(width, WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
-        params.gravity = Gravity.TOP | Gravity.START;
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+        params.gravity = Gravity.TOP | Gravity.LEFT;
         params.x = Math.max(dp(12), Math.min(anchor.left, metrics.widthPixels - width - dp(12)));
-        params.y = Math.max(dp(24), Math.min(anchor.top, metrics.heightPixels - dp(160)));
+        card.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(metrics.heightPixels - dp(56), View.MeasureSpec.AT_MOST));
+        params.y = Math.max(dp(24), Math.min(anchor.top, metrics.heightPixels - card.getMeasuredHeight() - dp(24)));
         try {
-            resultOverlay = card;
             windowManager.addView(card, params);
+            resultOverlay = card;
+            close.requestFocus();
         } catch (RuntimeException overlayError) {
             Log.e(TAG, "Unable to show result overlay", overlayError);
-            resultOverlay = null;
+            cancelOperation();
+            showToastLike(text);
         }
-        if (terminal || resultOverlay == null) finishOperation();
+        if (terminal) finishOperation();
     }
 
     private void failOperation(String message) {
-        showToastLike(message);
+        showResult(new Rect(dp(18), dp(100), dp(18), dp(100)), message, true, true);
+    }
+
+    private void cancelOperation() {
+        operationId++;
+        removeResultOverlay();
+        if (this.activeTranslator != null) closeTranslator(this.activeTranslator);
         finishOperation();
     }
 
     private void finishOperation() {
         mainHandler.removeCallbacks(captureTimeout);
+        mainHandler.removeCallbacks(recognitionTimeout);
         operationInFlight.set(false);
         if (running && bubble != null && bubble.isAttachedToWindow()) bubble.setVisibility(View.VISIBLE);
     }
@@ -393,7 +462,9 @@ public final class ScreenCaptureService extends AccessibilityService {
 
     private void hideBubble() {
         running = false;
+        operationId++;
         mainHandler.removeCallbacks(captureTimeout);
+        mainHandler.removeCallbacks(recognitionTimeout);
         capturePending.set(false);
         operationInFlight.set(false);
         if (selection != null) selection.recycleScreenshot();
@@ -411,6 +482,7 @@ public final class ScreenCaptureService extends AccessibilityService {
     }
 
     @Override public void onDestroy() {
+        connected = false;
         hideBubble();
         mainHandler.removeCallbacksAndMessages(null);
         unregisterReceiver(commandReceiver);
@@ -452,8 +524,9 @@ public final class ScreenCaptureService extends AccessibilityService {
             };
             touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
             setContentDescription("点击截屏翻译，长按关闭");
-            setClickable(true);
+            setOnClickListener(view -> this.click.run());
             setLongClickable(true);
+            setFocusable(true);
             setElevation(12 * getResources().getDisplayMetrics().density);
         }
 
@@ -464,10 +537,10 @@ public final class ScreenCaptureService extends AccessibilityService {
 
         @Override protected void onDraw(Canvas canvas) {
             float d = getResources().getDisplayMetrics().density;
-            paint.setColor(0xFF494FDF);
+            paint.setColor(ScreenUi.ACCENT);
             paint.setStyle(Paint.Style.FILL);
             canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, Math.min(getWidth(), getHeight()) / 2f - d, paint);
-            paint.setColor(Color.WHITE);
+            paint.setColor(ScreenUi.BG);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
             paint.setTextSize(20 * d);
@@ -495,16 +568,18 @@ public final class ScreenCaptureService extends AccessibilityService {
                         moved = true;
                         removeCallbacks(longPressCheck);
                     }
-                    params.x = downX + dx;
-                    params.y = downY + dy;
-                    manager.updateViewLayout(this, params);
+                    if (moved) {
+                        Rect bounds = manager.getCurrentWindowMetrics().getBounds();
+                        params.x = Math.max(0, Math.min(downX + dx, bounds.width() - getWidth()));
+                        params.y = Math.max(0, Math.min(downY + dy, bounds.height() - getHeight()));
+                        manager.updateViewLayout(this, params);
+                    }
                     return true;
                 case MotionEvent.ACTION_UP:
                     pressed = false;
                     removeCallbacks(longPressCheck);
                     if (!moved && !longPressed) {
                         performClick();
-                        click.run();
                     }
                     return true;
                 case MotionEvent.ACTION_CANCEL:
@@ -528,7 +603,7 @@ public final class ScreenCaptureService extends AccessibilityService {
         }
     }
 
-    private static final class SelectionView extends View {
+    private static final class SelectionView extends FrameLayout {
         interface Callback {
             void onSelected(Rect bitmapRect, Rect screenRect);
             void onCancel();
@@ -536,114 +611,138 @@ public final class ScreenCaptureService extends AccessibilityService {
 
         private final Bitmap screenshot;
         private final Callback callback;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF selection = new RectF();
-        private final Rect destination = new Rect();
-        private float startX;
-        private float startY;
-        private boolean drawing;
+        private final Button cancel;
+        private final Surface surface;
 
         SelectionView(Context context, Bitmap screenshot, Callback callback) {
             super(context);
             this.screenshot = screenshot;
             this.callback = callback;
-            setContentDescription("拖动框选要翻译的文字，右上角取消");
-            setClickable(true);
+
+            surface = new Surface(context);
+            addView(surface, new LayoutParams(-1, -1));
+            surface.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+            LinearLayout toolbar = new LinearLayout(context);
+            toolbar.setGravity(Gravity.CENTER_VERTICAL);
+            toolbar.setPadding(dp(10), dp(4), dp(10), dp(4));
+            toolbar.setBackground(ScreenUi.shape(context, ScreenUi.PANEL, 14, ScreenUi.LINE));
+            cancel = ScreenUi.button(context, "取消", false);
+            cancel.setOnClickListener(view -> callback.onCancel());
+            toolbar.addView(cancel, new LinearLayout.LayoutParams(-2, -2));
+            TextView help = ScreenUi.label(context, "拖动选择文字", 16, ScreenUi.TEXT, true);
+            help.setGravity(Gravity.CENTER);
+            toolbar.addView(help, new LinearLayout.LayoutParams(0, -2, 1));
+            LayoutParams top = new LayoutParams(-1, -2, Gravity.TOP);
+            top.setMargins(dp(12), dp(32), dp(12), 0);
+            addView(toolbar, top);
+
+            Button center = ScreenUi.button(context, "选择中央", true);
+            ScreenUi.icon(center, R.drawable.ic_scan, ScreenUi.BG);
+            center.setOnClickListener(view -> surface.chooseCenter());
+            LayoutParams bottom = new LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            addView(center, bottom);
+            setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                top.setMargins(safe.left + dp(12), safe.top + dp(12), safe.right + dp(12), 0);
+                bottom.bottomMargin = safe.bottom + dp(14);
+                toolbar.setLayoutParams(top);
+                center.setLayoutParams(bottom);
+                return insets;
+            });
         }
 
-        @Override protected void onDraw(Canvas canvas) {
-            float sx = getWidth() / (float) screenshot.getWidth();
-            float sy = getHeight() / (float) screenshot.getHeight();
-            destination.set(0, 0, getWidth(), getHeight());
-            canvas.drawBitmap(screenshot, null, destination, paint);
-            paint.setColor(0x99000000);
-            paint.setStyle(Paint.Style.FILL);
-            canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
-            if (!selection.isEmpty()) {
+        void focusControls() { cancel.requestFocus(); }
+
+        @Override public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.getAction() == KeyEvent.ACTION_UP) callback.onCancel();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
+        private int dp(int value) { return ScreenUi.dp(getContext(), value); }
+
+        void recycleScreenshot() {
+            if (!screenshot.isRecycled()) screenshot.recycle();
+        }
+
+        private final class Surface extends View {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            private final RectF selected = new RectF();
+            private final Rect destination = new Rect();
+            private float startX;
+            private float startY;
+
+            Surface(Context context) { super(context); }
+
+            @Override protected void onDraw(Canvas canvas) {
+                if (screenshot.isRecycled()) return;
+                destination.set(0, 0, getWidth(), getHeight());
+                canvas.drawBitmap(screenshot, null, destination, paint);
+                canvas.drawColor(0x99101725);
+                if (selected.isEmpty()) return;
                 canvas.save();
-                canvas.clipRect(selection);
+                canvas.clipRect(selected);
                 canvas.drawBitmap(screenshot, null, destination, paint);
                 canvas.restore();
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(dp(3));
-                paint.setColor(0xFF494FDF);
-                canvas.drawRoundRect(selection, dp(12), dp(12), paint);
+                paint.setColor(0xFF7DE7E2);
+                canvas.drawRoundRect(selected, dp(8), dp(8), paint);
+                paint.setStyle(Paint.Style.FILL);
             }
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Color.WHITE);
-            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-            paint.setTextSize(dp(16));
-            paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText(drawing ? "松手开始翻译" : "拖动框选文字", getWidth() / 2f, dp(54), paint);
-            paint.setColor(0xCC16181A);
-            canvas.drawRoundRect(getWidth() - dp(84), dp(20), getWidth() - dp(12), dp(64), dp(22), dp(22), paint);
-            paint.setColor(Color.WHITE);
-            paint.setTextSize(dp(14));
-            canvas.drawText("取消", getWidth() - dp(48), dp(48), paint);
-            paint.setTextAlign(Paint.Align.LEFT);
-        }
 
-        @Override public boolean onTouchEvent(MotionEvent event) {
-            float x = event.getX();
-            float y = event.getY();
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    if (x >= getWidth() - dp(96) && y <= dp(78)) {
-                        performClick();
-                        callback.onCancel();
-                        return true;
-                    }
-                    startX = x;
-                    startY = y;
-                    drawing = true;
-                    selection.set(x, y, x, y);
-                    invalidate();
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    selection.set(Math.min(startX, x), Math.min(startY, y),
-                            Math.max(startX, x), Math.max(startY, y));
-                    invalidate();
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    drawing = false;
-                    selection.set(Math.min(startX, x), Math.min(startY, y),
-                            Math.max(startX, x), Math.max(startY, y));
-                    if (selection.width() < dp(32) || selection.height() < dp(24)) {
-                        selection.setEmpty();
+            void chooseCenter() {
+                selected.set(getWidth() * .12f, getHeight() * .32f,
+                        getWidth() * .88f, getHeight() * .68f);
+                submit();
+            }
+
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                float x = Math.max(0, Math.min(event.getX(), getWidth()));
+                float y = Math.max(0, Math.min(event.getY(), getHeight()));
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = x;
+                        startY = y;
+                        selected.setEmpty();
                         invalidate();
                         return true;
-                    }
-                    float scaleX = screenshot.getWidth() / (float) getWidth();
-                    float scaleY = screenshot.getHeight() / (float) getHeight();
-                    Rect bitmapRect = new Rect(
-                            clamp(Math.round(selection.left * scaleX), 0, screenshot.getWidth() - 1),
-                            clamp(Math.round(selection.top * scaleY), 0, screenshot.getHeight() - 1),
-                            clamp(Math.round(selection.right * scaleX), 1, screenshot.getWidth()),
-                            clamp(Math.round(selection.bottom * scaleY), 1, screenshot.getHeight()));
-                    Rect screenRect = new Rect(Math.round(selection.left), Math.round(selection.top),
-                            Math.round(selection.right), Math.round(selection.bottom));
-                    callback.onSelected(bitmapRect, screenRect);
-                    return true;
-                default:
-                    return true;
+                    case MotionEvent.ACTION_MOVE:
+                    case MotionEvent.ACTION_UP:
+                        selected.set(Math.min(startX, x), Math.min(startY, y),
+                                Math.max(startX, x), Math.max(startY, y));
+                        if (event.getActionMasked() == MotionEvent.ACTION_UP) submit();
+                        invalidate();
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        selected.setEmpty();
+                        invalidate();
+                        return true;
+                    default:
+                        return true;
+                }
             }
-        }
 
-        @Override public boolean performClick() {
-            super.performClick();
-            return true;
-        }
-
-        private int dp(int value) {
-            return Math.round(value * getResources().getDisplayMetrics().density);
-        }
-
-        private static int clamp(int value, int min, int max) {
-            return Math.max(min, Math.min(value, max));
-        }
-
-        void recycleScreenshot() {
-            if (!screenshot.isRecycled()) screenshot.recycle();
+            private void submit() {
+                if (selected.width() < dp(32) || selected.height() < dp(24)) {
+                    selected.setEmpty();
+                    return;
+                }
+                float scaleX = screenshot.getWidth() / (float) getWidth();
+                float scaleY = screenshot.getHeight() / (float) getHeight();
+                int left = Math.min(screenshot.getWidth() - 1, Math.round(selected.left * scaleX));
+                int top = Math.min(screenshot.getHeight() - 1, Math.round(selected.top * scaleY));
+                Rect bitmapRect = new Rect(left, top,
+                        Math.max(left + 1, Math.round(selected.right * scaleX)),
+                        Math.max(top + 1, Math.round(selected.bottom * scaleY)));
+                Rect screenRect = new Rect(Math.round(selected.left), Math.round(selected.top),
+                        Math.round(selected.right), Math.round(selected.bottom));
+                callback.onSelected(bitmapRect, screenRect);
+            }
         }
     }
 }

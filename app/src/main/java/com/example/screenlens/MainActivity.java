@@ -3,43 +3,56 @@ package com.example.screenlens;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 public final class MainActivity extends Activity {
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable startTimeout = () -> {
+        starting = false;
+        if (!ScreenCaptureService.isRunning()) {
+            startFailed = true;
+            ScreenCaptureService.setBubbleEnabled(this, false);
+        }
+        updateState();
+    };
     private TextView statusTitle;
     private TextView statusBody;
-    private Button startButton;
-    private boolean awaitingAccessibility;
+    private Button action;
+    private boolean visitedSettings;
+    private boolean settingsFailed;
+    private boolean starting;
+    private boolean startFailed;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
+            if (ScreenCaptureService.isRunning()) {
+                starting = false;
+                startFailed = false;
+                handler.removeCallbacks(startTimeout);
+            }
             updateState();
         }
     };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setStatusBarColor(Color.BLACK);
-        getWindow().setNavigationBarColor(Color.BLACK);
+        visitedSettings = state != null && state.getBoolean("visited_settings");
         setContentView(buildContent());
     }
 
@@ -47,11 +60,22 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         IntentFilter filter = new IntentFilter(ScreenCaptureService.ACTION_STATE_CHANGED);
+        String permission = getPackageName() + ".CONTROL";
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(stateReceiver, filter, RECEIVER_NOT_EXPORTED);
+            registerReceiver(stateReceiver, filter, permission, null, RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(stateReceiver, filter);
+            registerReceiver(stateReceiver, filter, permission, null);
         }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        updateState();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("visited_settings", visitedSettings);
     }
 
     @Override protected void onStop() {
@@ -59,196 +83,148 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
-    @Override protected void onResume() {
-        super.onResume();
-        if (awaitingAccessibility && ScreenCaptureService.isAccessibilityEnabled(this)) {
-            awaitingAccessibility = false;
-            ScreenCaptureService.setBubbleEnabled(this, true);
-        }
-        updateState();
-        if (startButton != null) startButton.postDelayed(this::updateState, 250);
+    @Override protected void onDestroy() {
+        handler.removeCallbacks(startTimeout);
+        super.onDestroy();
     }
 
     private View buildContent() {
-        int p = dp(24);
-        LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(p, dp(28), p, dp(36));
-        page.setBackgroundColor(Color.BLACK);
+        LinearLayout page = ScreenUi.column(this);
+        page.setPadding(dp(22), dp(18), dp(22), dp(28));
 
-        TextView brand = text("SCREEN LENS  ·  屏译球", 13, 0xFF8D969E, Typeface.BOLD);
-        brand.setLetterSpacing(0.12f);
+        TextView brand = ScreenUi.label(this, "屏译球", 20, ScreenUi.TEXT, true);
+        ScreenUi.icon(brand, R.drawable.ic_scan, ScreenUi.ACCENT);
         page.addView(brand);
 
-        TextView title = text("圈一下，\n立刻看中文。", 40, Color.WHITE, Typeface.BOLD);
-        title.setLetterSpacing(-0.03f);
-        page.addView(title, margins(-2, 26, 0, 12));
+        TextView title = ScreenUi.label(this, "截屏翻译", 36, ScreenUi.TEXT, true);
+        title.setAccessibilityHeading(true);
+        ScreenUi.add(page, title, 22);
+        ScreenUi.add(page, ScreenUi.label(this,
+                "点击悬浮球后框选画面，将识别到的文字翻译为中文。", 16, ScreenUi.MUTED, false), 5);
 
-        TextView subtitle = text("悬浮球截取当前画面，框选文字后在原位置显示中文翻译。", 16, 0xFFB7BBC0, Typeface.NORMAL);
-        subtitle.setLineSpacing(dp(3), 1f);
-        page.addView(subtitle, margins(0, 0, 0, 24));
+        LinearLayout example = new LinearLayout(this);
+        example.setGravity(Gravity.CENTER_VERTICAL);
+        example.setPadding(dp(14), dp(17), dp(14), dp(17));
+        example.setBackground(ScreenUi.shape(this, ScreenUi.PANEL, 16, ScreenUi.LINE));
+        TextView source = ScreenUi.label(this, "Good morning", 17, ScreenUi.TEXT, true);
+        source.setGravity(Gravity.CENTER);
+        source.setPadding(dp(6), dp(14), dp(6), dp(14));
+        source.setBackground(ScreenUi.shape(this, ScreenUi.BG, 9, ScreenUi.ACCENT));
+        example.addView(source, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView arrow = ScreenUi.label(this, "→", 22, ScreenUi.ACCENT, true);
+        arrow.setGravity(Gravity.CENTER);
+        example.addView(arrow, new LinearLayout.LayoutParams(dp(32), -2));
+        TextView target = ScreenUi.label(this, "早上好", 17, ScreenUi.BG, true);
+        target.setGravity(Gravity.CENTER);
+        target.setPadding(dp(6), dp(14), dp(6), dp(14));
+        target.setBackground(ScreenUi.shape(this, ScreenUi.ACCENT, 9, 0));
+        example.addView(target, new LinearLayout.LayoutParams(0, -2, 1));
+        example.setContentDescription("翻译示例：Good morning，早上好。");
+        example.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        source.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        target.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        ScreenUi.add(page, example, 20);
 
-        PreviewView preview = new PreviewView(this);
-        page.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(210)));
-
-        LinearLayout status = new LinearLayout(this);
-        status.setOrientation(LinearLayout.VERTICAL);
-        status.setPadding(dp(20), dp(18), dp(20), dp(18));
-        status.setBackground(round(0xFF16181A, 20, 0, 0));
-        statusTitle = text("尚未启动", 18, Color.WHITE, Typeface.BOLD);
-        statusBody = text("首次只需开启一次系统无障碍服务", 14, 0xFF8D969E, Typeface.NORMAL);
-        status.addView(statusTitle);
-        status.addView(statusBody, margins(0, 5, 0, 0));
-        page.addView(status, margins(0, 24, 0, 16));
-
-        startButton = button("开启悬浮翻译", Color.BLACK, Color.WHITE, 0);
-        startButton.setOnClickListener(v -> beginSetup());
-        page.addView(startButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
-
-        Button stop = button("停止并关闭悬浮窗", Color.WHITE, Color.BLACK, 0xFF3A3D40);
-        stop.setOnClickListener(v -> {
-            ScreenCaptureService.setBubbleEnabled(this, false);
-            startButton.postDelayed(this::updateState, 100);
+        LinearLayout status = ScreenUi.column(this);
+        status.setPadding(dp(16), dp(15), dp(16), dp(15));
+        status.setBackground(ScreenUi.shape(this, ScreenUi.PANEL, 16, ScreenUi.LINE));
+        statusTitle = ScreenUi.label(this, "", 19, ScreenUi.TEXT, true);
+        statusTitle.setAccessibilityHeading(true);
+        statusTitle.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        statusBody = ScreenUi.label(this, "", 15, ScreenUi.MUTED, false);
+        action = ScreenUi.button(this, "", true);
+        action.setOnClickListener(view -> {
+            if (ScreenCaptureService.isRunning()) {
+                ScreenCaptureService.setBubbleEnabled(this, false);
+            } else if (ScreenCaptureService.isAccessibilityEnabled(this)) {
+                starting = true;
+                startFailed = false;
+                ScreenCaptureService.setBubbleEnabled(this, true);
+                handler.postDelayed(startTimeout, 2500);
+                updateState();
+            } else {
+                requestPermission();
+            }
         });
-        page.addView(stop, margins(0, 12, 0, 26));
+        status.addView(statusTitle);
+        ScreenUi.add(status, statusBody, 6);
+        ScreenUi.add(status, action, 14);
+        ScreenUi.add(page, status, 19);
 
-        TextView flow = text("1  点悬浮球    2  拖框选区    3  查看中文", 14, 0xFF8D969E, Typeface.BOLD);
-        page.addView(flow);
-        TextView privacy = text("仅在设备内处理。截图不写入相册、不上传；首次翻译某种语言时会下载 ML Kit 模型。", 13, 0xFF5C5E60, Typeface.NORMAL);
-        privacy.setLineSpacing(dp(2), 1f);
-        page.addView(privacy, margins(0, 12, 0, 0));
+        View divider = new View(this);
+        divider.setBackgroundColor(ScreenUi.LINE);
+        LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(-1, dp(1));
+        line.topMargin = dp(22);
+        page.addView(divider, line);
+        TextView privacy = ScreenUi.label(this, "本地处理 · 保护隐私", 17, ScreenUi.TEXT, true);
+        ScreenUi.icon(privacy, R.drawable.ic_lock, ScreenUi.ACCENT);
+        ScreenUi.add(page, privacy, 16);
+        ScreenUi.add(page, ScreenUi.label(this,
+                "截图只在内存中处理，不保存或上传。首次翻译一种语言时需要下载语言模型。", 14, ScreenUi.MUTED, false), 6);
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(ScreenUi.BG);
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
         scroll.addView(page);
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return insets;
+        });
         return scroll;
     }
 
-    private void beginSetup() {
-        if (ScreenCaptureService.isRunning()) {
-            showMessage("悬浮翻译已开启", "切到任意 App，点击屏幕边缘的“译”即可框选。\n");
-            return;
-        }
-        if (!ScreenCaptureService.isAccessibilityEnabled(this)) {
-            awaitingAccessibility = true;
-            new AlertDialog.Builder(this)
-                    .setTitle("开启屏译球服务")
-                    .setMessage("请在系统列表中找到“屏译球”并开启。此授权只需一次；应用仅在你点击悬浮球后截图，不读取控件内容。")
-                    .setNegativeButton("取消", (dialog, which) -> awaitingAccessibility = false)
-                    .setPositiveButton("去开启", (dialog, which) -> {
-                        ScreenCaptureService.setBubbleEnabled(this, true);
+    private void requestPermission() {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("前往系统授权")
+                .setIcon(R.drawable.ic_lock)
+                .setMessage("请在 Android 无障碍设置中启用“屏译球”。回来后，点“启动悬浮球”。只有点击悬浮球才会截屏，应用不读取其他应用的控件内容。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("打开设置", (ignored, which) -> {
+                    try {
                         startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                    })
-                    .show();
-            return;
-        }
-        ScreenCaptureService.setBubbleEnabled(this, true);
-        startButton.postDelayed(this::updateState, 100);
+                        visitedSettings = true;
+                        settingsFailed = false;
+                    } catch (ActivityNotFoundException | SecurityException error) {
+                        settingsFailed = true;
+                        updateState();
+                    }
+                }).create();
+        dialog.show();
+        dialog.getWindow().setBackgroundDrawable(ScreenUi.shape(this, ScreenUi.PANEL, 23, ScreenUi.LINE));
     }
 
     private void updateState() {
-        if (statusTitle == null) return;
         boolean running = ScreenCaptureService.isRunning();
-        statusTitle.setText(running ? "悬浮翻译运行中" : "尚未启动");
-        boolean enabled = ScreenCaptureService.isAccessibilityEnabled(this);
-        statusBody.setText(running ? "切到其他 App，点击“译”开始框选；长按关闭"
-                : enabled ? "服务已授权，点击下方按钮即可恢复悬浮球" : "首次只需开启一次系统无障碍服务");
-        startButton.setText(running ? "悬浮球已开启" : "开启悬浮翻译");
-        startButton.setEnabled(!running);
-        startButton.setAlpha(running ? 0.55f : 1f);
-    }
-
-    private void showMessage(String title, String body) {
-        new AlertDialog.Builder(this).setTitle(title).setMessage(body).setPositiveButton("知道了", null).show();
-    }
-
-    private TextView text(String value, float size, int color, int style) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(size);
-        view.setTextColor(color);
-        view.setTypeface(Typeface.create("sans", style));
-        return view;
-    }
-
-    private Button button(String label, int textColor, int fillColor, int strokeColor) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setTextSize(16);
-        button.setTextColor(textColor);
-        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        button.setAllCaps(false);
-        button.setGravity(Gravity.CENTER);
-        button.setBackground(round(fillColor, 999, strokeColor, strokeColor == 0 ? 0 : 1));
-        return button;
-    }
-
-    private GradientDrawable round(int color, int radiusDp, int strokeColor, int strokeDp) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(dp(radiusDp));
-        if (strokeDp > 0) drawable.setStroke(dp(strokeDp), strokeColor);
-        return drawable;
-    }
-
-    private LinearLayout.LayoutParams margins(int left, int top, int right, int bottom) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.setMargins(dp(left), dp(top), dp(right), dp(bottom));
-        return params;
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private static final class PreviewView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF rect = new RectF();
-
-        PreviewView(Context context) {
-            super(context);
-            setBackground(roundStatic(0xFF0A0A0A, context, 28));
-            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        boolean allowed = ScreenCaptureService.isAccessibilityEnabled(this);
+        int color = running ? ScreenUi.GOOD : ScreenUi.ACCENT;
+        if (running) {
+            statusTitle.setText("悬浮球运行中");
+            statusBody.setText("点击“译”再框选文字。拖动可移动，长按可关闭。");
+            action.setText("停止悬浮球");
+        } else if (starting) {
+            statusTitle.setText("正在启动悬浮球…");
+            statusBody.setText("正在等待 Android 无障碍服务响应。");
+            action.setText("正在启动");
+        } else if (allowed) {
+            statusTitle.setText(startFailed ? "未能显示悬浮球" : "已授权 · 未启动");
+            statusBody.setText(startFailed ? "确认系统中的屏译球服务已启用，然后重试。" : "启动后，在需要翻译的画面点击悬浮球。");
+            action.setText(startFailed ? "重试启动" : "启动悬浮球");
+            if (startFailed) color = ScreenUi.WARNING;
+        } else {
+            statusTitle.setText(settingsFailed ? "无法打开系统设置" : visitedSettings ? "还未授权" : "尚未授权");
+            statusBody.setText(settingsFailed ? "请从 Android 设置打开无障碍服务。" : "启用 Android 无障碍服务后，才能使用悬浮翻译。");
+            action.setText("了解并授权");
+            if (settingsFailed) color = ScreenUi.WARNING;
         }
-
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float d = getResources().getDisplayMetrics().density;
-            paint.setColor(0xFF25282B);
-            paint.setStyle(Paint.Style.FILL);
-            for (int i = 0; i < 3; i++) {
-                float y = (45 + i * 30) * d;
-                canvas.drawRoundRect(28 * d, y, (getWidth() / d - 30 - i * 24) * d, y + 10 * d, 5 * d, 5 * d, paint);
-            }
-            rect.set(48 * d, 34 * d, getWidth() - 36 * d, 139 * d);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(3 * d);
-            paint.setColor(0xFF494FDF);
-            canvas.drawRoundRect(rect, 14 * d, 14 * d, paint);
-
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Color.WHITE);
-            canvas.drawRoundRect(68 * d, 112 * d, getWidth() - 18 * d, 184 * d, 18 * d, 18 * d, paint);
-            paint.setColor(0xFF191C1F);
-            paint.setTextSize(17 * d);
-            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-            canvas.drawText("Translation appears here", 86 * d, 154 * d, paint);
-
-            paint.setColor(0xFF494FDF);
-            canvas.drawCircle(getWidth() - 40 * d, 38 * d, 27 * d, paint);
-            paint.setColor(Color.WHITE);
-            paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(18 * d);
-            canvas.drawText("译", getWidth() - 40 * d, 45 * d, paint);
-            paint.setTextAlign(Paint.Align.LEFT);
-        }
-
-        private static GradientDrawable roundStatic(int color, Context context, int radiusDp) {
-            GradientDrawable drawable = new GradientDrawable();
-            drawable.setColor(color);
-            drawable.setCornerRadius(radiusDp * context.getResources().getDisplayMetrics().density);
-            return drawable;
-        }
+        ScreenUi.icon(statusTitle, running ? R.drawable.ic_check : R.drawable.ic_lock, color);
+        ScreenUi.styleButton(action, allowed && !running);
+        ScreenUi.icon(action, running ? R.drawable.ic_stop : allowed ? R.drawable.ic_play : R.drawable.ic_lock,
+                allowed && !running ? ScreenUi.BG : ScreenUi.ACCENT);
+        action.setEnabled(!starting);
     }
+
+    private int dp(int amount) { return ScreenUi.dp(this, amount); }
 }
